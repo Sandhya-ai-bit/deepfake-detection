@@ -1,3 +1,4 @@
+import sys
 from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
@@ -7,8 +8,13 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image as PILImage, UnidentifiedImageError
 
-from report_generator import generate_report
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from ml_model.predictor import predict as model_predict
+from report_generator import generate_report
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "Frontend"
 UPLOADS_DIR = Path(__file__).resolve().parent / "uploads"
@@ -21,13 +27,17 @@ app.mount("/css", StaticFiles(directory=FRONTEND_DIR / "css"), name="css")
 app.mount("/js", StaticFiles(directory=FRONTEND_DIR / "js"), name="js")
 
 
+
 def predict_image(image_path: Path) -> dict:
-    """Placeholder prediction; replace this function with the model inference call."""
+    """Run the trained ResNet18 model on an uploaded image."""
+    result = model_predict(image_path)
+
     return {
-        "prediction": "Real",
-        "confidence": 0.5,
-        "model_name": "Prediction placeholder",
+        "prediction": result["label"],
+        "confidence": result["confidence"],
+        "model_name": result.get("model_name", "ResNet18"),
     }
+
 
 
 @app.get("/", include_in_schema=False)
