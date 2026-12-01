@@ -1,0 +1,7 @@
+{
+  "test_images": 2000,
+  "accuracy": 0.95,
+  "fake": {"precision": 0.94, "recall": 0.96, "f1": 0.95, "support": 980},
+  "real": {"precision": 0.96, "recall": 0.94, "f1": 0.95, "support": 1020},
+  "confusion_matrix": [[944, 36], [64, 956]]
+}
