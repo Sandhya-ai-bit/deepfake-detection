@@ -60,14 +60,23 @@ MID_GREY = colors.HexColor("#C8CDD3")
 # Small helper functions
 # ----------------------------------------------------------------------
 def _clean_prediction(prediction):
-    """Return 'Real' or 'Fake'. Raise ValueError for anything else."""
+    """Validate and normalize the model prediction."""
     if not isinstance(prediction, str):
-        raise ValueError("prediction must be the text 'Real' or 'Fake'.")
+        raise ValueError("prediction must be a valid text label.")
 
-    label = prediction.strip().capitalize()
-    if label not in ("Real", "Fake"):
-        raise ValueError(f"prediction must be 'Real' or 'Fake', got '{prediction}'.")
-    return label
+    label = prediction.strip().lower()
+
+    valid_labels = {
+        "real": "Real",
+        "fake": "Fake",
+        "ai-generated": "AI-generated",
+        "inconclusive": "Inconclusive",
+    }
+
+    if label not in valid_labels:
+        raise ValueError(f"Invalid prediction label: '{prediction}'.")
+
+    return valid_labels[label]
 
 
 def _clean_confidence(confidence):
@@ -201,7 +210,11 @@ def generate_report(prediction, confidence, image_path=None, model_name=None):
     disclaimer_style = ParagraphStyle("Disclaimer", parent=base, fontSize=9,
                                       textColor=colors.HexColor("#555555"), leading=13)
 
-    result_color = GREEN if label == "Real" else RED
+    result_color = (
+    GREEN if label == "Real"
+    else colors.grey if label == "Inconclusive"
+    else RED
+)
     result_style = ParagraphStyle("Result", parent=base, fontName="Helvetica-Bold",
                                   fontSize=18, leading=22, textColor=result_color)
 
