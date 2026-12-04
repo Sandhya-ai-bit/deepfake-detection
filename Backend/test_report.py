@@ -11,6 +11,11 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
+try:
+    import numpy as np
+except ImportError:  # numpy is optional
+    np = None
+
 from report_generator import generate_report
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -38,6 +43,19 @@ def make_sample_images():
 
     # 3. A fake "image": a text file pretending to be a JPG
     (SAMPLE_DIR / "not_an_image.jpg").write_text("this is not an image")
+
+    # 4. Heatmap files: grayscale and already-coloured (different size on purpose)
+    gray = Image.new("L", (64, 48), 0)
+    ImageDraw.Draw(gray).ellipse((20, 10, 44, 38), fill=255)
+    gray.save(SAMPLE_DIR / "heatmap_gray.png")
+    Image.new("RGB", (64, 48), (255, 40, 0)).save(SAMPLE_DIR / "heatmap_colored.png")
+    (SAMPLE_DIR / "not_a_heatmap.png").write_text("this is not an image")
+
+
+def face_heatmap_array():
+    """A smooth blob over the face area of test_face.jpg (7x7 grid, uneven range)."""
+    ys, xs = np.mgrid[0:40, 0:60]
+    return np.exp(-(((xs - 30) / 12.0) ** 2 + ((ys - 17) / 8.0) ** 2)) * 7.5 - 2.0
 
 
 def check_ok(name, **kwargs):
@@ -86,6 +104,34 @@ if __name__ == "__main__":
     check_ok("Weird image_path type", prediction="Real", confidence=0.8, image_path=12345)
     check_ok("Special characters in model name", prediction="Fake", confidence=1,
              model_name="<b>Model & Co</b>")
+
+    print("\n--- Heatmap cases (report should still be created) ---")
+    face = SAMPLE_DIR / "test_face.jpg"
+    if np is not None:
+        check_ok("Heatmap from numpy array", prediction="Fake", confidence=0.9345,
+                 image_path=face, model_name="CNN v1", heatmap=face_heatmap_array())
+        check_ok("Heatmap, constant array", prediction="Real", confidence=0.6,
+                 image_path=face, heatmap=np.ones((10, 10)))
+        check_ok("Heatmap with NaN values", prediction="Real", confidence=0.6,
+                 image_path=face, heatmap=np.array([[0.0, np.nan], [1.0, np.inf]]))
+        check_ok("Heatmap, wrong shape (3-D)", prediction="Real", confidence=0.6,
+                 image_path=face, heatmap=np.zeros((4, 4, 3)))
+        check_ok("Heatmap array, no image", prediction="Fake", confidence=0.8,
+                 heatmap=face_heatmap_array())
+    check_ok("Heatmap from grayscale file", prediction="Fake", confidence=0.9,
+             image_path=face, heatmap=SAMPLE_DIR / "heatmap_gray.png")
+    check_ok("Heatmap from coloured file (str path)", prediction="Fake", confidence=0.9,
+             image_path=face, heatmap=str(SAMPLE_DIR / "heatmap_colored.png"))
+    check_ok("Heatmap file, no image", prediction="Fake", confidence=0.9,
+             heatmap=SAMPLE_DIR / "heatmap_gray.png")
+    check_ok("Heatmap file missing", prediction="Real", confidence=0.7,
+             image_path=face, heatmap="does/not/exist.png")
+    check_ok("Heatmap file not an image", prediction="Real", confidence=0.7,
+             image_path=face, heatmap=SAMPLE_DIR / "not_a_heatmap.png")
+    check_ok("Heatmap of a weird type", prediction="Real", confidence=0.7,
+             image_path=face, heatmap=object())
+    check_ok("Heatmap + broken image", prediction="Real", confidence=0.7,
+             image_path=SAMPLE_DIR / "not_an_image.jpg", heatmap=SAMPLE_DIR / "heatmap_gray.png")
 
     print("\n--- Bad inputs that should raise ValueError ---")
     check_error("Prediction is 'Maybe'", prediction="Maybe", confidence=0.5)
