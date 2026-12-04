@@ -40,7 +40,7 @@ def predict(image):
     elif CLASS_NAMES[idx] == "real":
         label = "Real"
     else:
-        label = "AI-generated"
+        label = "Fake"
 
     grayscale = _cam(input_tensor=x, targets=None)[0]
     rgb = np.array(img.resize((224, 224))).astype(np.float32) / 255.0

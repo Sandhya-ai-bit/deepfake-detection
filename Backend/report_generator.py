@@ -4,12 +4,19 @@ report_generator.py
 PDF report module for the Deepfake Image Detection System.
 
 Main function:
-    generate_report(prediction, confidence, image_path=None, model_name=None)
+    generate_report(prediction, confidence, image_path=None, model_name=None,
+                    heatmap=None)
 
 It builds a one-page PDF report and saves it in the `reports/` folder
 (next to this file). It returns the path of the saved PDF.
 
+Heatmap (optional): pass the explanation map from your model (e.g. Grad-CAM)
+as `heatmap`. It can be a 2-D array (numpy / torch tensor) or the path of an
+image file. The report then shows the uploaded image next to a colour overlay
+of the heatmap, with a Low -> High legend.
+
 Requires: reportlab, Pillow   (pip install -r requirements.txt)
+          numpy is only needed when you pass the heatmap as an array.
 """
 
 import uuid
@@ -19,6 +26,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape  # makes text safe for ReportLab Paragraphs
 
 from PIL import Image as PILImage
+from PIL import ImageChops
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -42,6 +50,12 @@ REPORTS_DIR = Path(__file__).resolve().parent / "reports"
 MAX_IMAGE_WIDTH = 8 * cm    # the image is shrunk to fit inside this box
 MAX_IMAGE_HEIGHT = 8 * cm
 
+# Used when the image and the heatmap are shown side by side.
+PANEL_WIDTH = 7.6 * cm
+PANEL_HEIGHT = 7.6 * cm
+OVERLAY_STRENGTH = 0.65     # 0-1: how strongly "hot" areas cover the photo
+PRECOLORED_BLEND = 0.45     # blend amount when the heatmap is already coloured
+
 DISCLAIMER_TEXT = (
     "This report was produced by an automated machine-learning model. "
     "Predictions can be incorrect and should not be treated as proof that "
@@ -60,23 +74,14 @@ MID_GREY = colors.HexColor("#C8CDD3")
 # Small helper functions
 # ----------------------------------------------------------------------
 def _clean_prediction(prediction):
-    """Validate and normalize the model prediction."""
+    """Return 'Real' or 'Fake'. Raise ValueError for anything else."""
     if not isinstance(prediction, str):
-        raise ValueError("prediction must be a valid text label.")
+        raise ValueError("prediction must be the text 'Real' or 'Fake'.")
 
-    label = prediction.strip().lower()
-
-    valid_labels = {
-        "real": "Real",
-        "fake": "Fake",
-        "ai-generated": "AI-generated",
-        "inconclusive": "Inconclusive",
-    }
-
-    if label not in valid_labels:
-        raise ValueError(f"Invalid prediction label: '{prediction}'.")
-
-    return valid_labels[label]
+    label = prediction.strip().capitalize()
+    if label not in ("Real", "Fake"):
+        raise ValueError(f"prediction must be 'Real' or 'Fake', got '{prediction}'.")
+    return label
 
 
 def _clean_confidence(confidence):
@@ -98,13 +103,12 @@ def _clean_confidence(confidence):
     return value
 
 
-def _load_image(image_path):
+def _open_rgb(image_path):
     """
-    Try to load the uploaded image for the PDF.
+    Open an image file as an RGB Pillow image.
 
-    Returns (image_flowable, message).
-    If the image cannot be used, image_flowable is None and message explains why.
-    This function never crashes the report.
+    Returns (pil_image, message). If the file cannot be used, pil_image is None
+    and message explains why. This function never raises.
     """
     if image_path is None or str(image_path).strip() == "":
         return None, "No image was provided."
@@ -118,22 +122,289 @@ def _load_image(image_path):
         return None, "Image file was not found."
 
     try:
-        # Open with Pillow, convert to RGB and keep a JPEG copy in memory.
-        # This lets us support PNG, JPG, WEBP, BMP, etc. (even images with transparency).
+        # Convert to RGB so PNG, JPG, WEBP, BMP, ... (even images with
+        # transparency) all work the same way.
         with PILImage.open(path) as img:
-            img = img.convert("RGB")
-            width, height = img.size
-            buffer = BytesIO()
-            img.save(buffer, format="JPEG", quality=90)
-        buffer.seek(0)
+            return img.convert("RGB"), ""
     except Exception:
         # Corrupted file, not an image, too big, etc.
         return None, "The file could not be read as an image."
 
-    # Shrink the image to fit the box, keeping the original proportions.
-    scale = min(MAX_IMAGE_WIDTH / width, MAX_IMAGE_HEIGHT / height, 1.0)
-    pdf_image = Image(buffer, width=width * scale, height=height * scale)
-    return pdf_image, ""
+
+def _to_flowable(pil_img, max_width, max_height):
+    """Turn a Pillow image into a ReportLab image that fits inside the box."""
+    width, height = pil_img.size
+    buffer = BytesIO()
+    pil_img.convert("RGB").save(buffer, format="JPEG", quality=90)
+    buffer.seek(0)
+
+    # Shrink to fit the box, keeping the original proportions.
+    scale = min(max_width / width, max_height / height, 1.0)
+    return Image(buffer, width=width * scale, height=height * scale)
+
+
+def _load_image(image_path):
+    """
+    Try to load the uploaded image for the PDF.
+
+    Returns (image_flowable, message).
+    If the image cannot be used, image_flowable is None and message explains why.
+    This function never crashes the report.
+    """
+    pil_img, message = _open_rgb(image_path)
+    if pil_img is None:
+        return None, message
+    return _to_flowable(pil_img, MAX_IMAGE_WIDTH, MAX_IMAGE_HEIGHT), ""
+
+
+# ----------------------------------------------------------------------
+# Heatmap helpers
+# ----------------------------------------------------------------------
+def _build_colormap():
+    """Return three 256-value lookup tables (R, G, B) for a blue->red 'jet' colormap."""
+
+    def channel(offset):
+        values = []
+        for v in range(256):
+            x = v / 255.0
+            values.append(int(round(255 * max(0.0, min(1.0, 1.5 - abs(4 * x - offset))))))
+        return values
+
+    return channel(3), channel(2), channel(1)
+
+
+_RED_LUT, _GREEN_LUT, _BLUE_LUT = _build_colormap()
+
+
+def _colorize(gray):
+    """Apply the blue->red colormap to a grayscale ('L') image. Returns RGB."""
+    return PILImage.merge("RGB", (
+        gray.point(_RED_LUT),
+        gray.point(_GREEN_LUT),
+        gray.point(_BLUE_LUT),
+    ))
+
+
+def _is_grey(rgb):
+    """True if an RGB image has identical R, G and B channels (a grayscale picture)."""
+    r, g, b = rgb.split()
+    return (ImageChops.difference(r, g).getbbox() is None
+            and ImageChops.difference(g, b).getbbox() is None)
+
+
+def _array_to_gray(array_like):
+    """
+    Turn a 2-D array (numpy array, torch tensor, nested list...) into an 'L' image.
+    Values are rescaled so the smallest becomes 0 and the largest 255.
+    Returns (gray_image, message).
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        return None, "numpy is needed to use an array as a heatmap (pip install numpy)."
+
+    try:
+        data = np.asarray(array_like, dtype=float).squeeze()
+    except Exception:
+        return None, "The heatmap could not be converted to numbers."
+
+    if data.ndim != 2 or data.size == 0:
+        return None, "The heatmap array must be 2-D (height x width)."
+
+    data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
+    low, high = float(data.min()), float(data.max())
+    if high > low:
+        data = (data - low) / (high - low)
+    else:
+        data = np.zeros_like(data)  # flat map: nothing stands out
+    return PILImage.fromarray((data * 255).astype("uint8")), ""
+
+
+def _prepare_heatmap(heatmap):
+    """
+    Load the heatmap given by the caller.
+
+    Returns (kind, pil_image, message) where kind is
+      "intensity" - a grayscale map; we colour it ourselves
+      "colored"   - an already coloured picture (e.g. saved by Grad-CAM tools)
+      None        - the heatmap cannot be used; message explains why
+    This function never raises.
+    """
+    if heatmap is None:
+        return None, None, "No heatmap was provided."
+
+    try:
+        # --- A: a file path ------------------------------------------------
+        if isinstance(heatmap, (str, Path)):
+            if str(heatmap).strip() == "":
+                return None, None, "No heatmap was provided."
+            path = Path(heatmap)
+            if not path.is_file():
+                return None, None, "Heatmap file was not found."
+            try:
+                with PILImage.open(path) as img:
+                    img.load()
+                    mode = img.mode
+                    if mode == "L":
+                        gray = img.copy()
+                    elif mode in ("I", "I;16", "F"):
+                        # 16-bit / float maps: let the array code rescale them
+                        gray, message = _array_to_gray(_pixels_as_rows(img))
+                        if gray is None:
+                            return None, None, message
+                        return "intensity", gray, ""
+                    else:
+                        rgb = img.convert("RGB")
+                        if not _is_grey(rgb):
+                            return "colored", rgb, ""
+                        gray = rgb.convert("L")
+            except Exception:
+                return None, None, "The heatmap file could not be read as an image."
+            # Stretch a (possibly faint) grayscale map to the full 0-255 range.
+            lo, hi = gray.getextrema()
+            if hi > lo:
+                gray = gray.point([int(round((v - lo) * 255 / (hi - lo))) for v in range(256)])
+            return "intensity", gray, ""
+
+        # --- B: an array / tensor -------------------------------------------
+        gray, message = _array_to_gray(heatmap)
+        if gray is None:
+            return None, None, message
+        return "intensity", gray, ""
+
+    except Exception:
+        return None, None, "The heatmap could not be used."
+
+
+def _pixels_as_rows(img):
+    """Pixel values of a Pillow image as a list of rows (used for 16-bit / float maps)."""
+    width, height = img.size
+    data = list(img.getdata())
+    return [data[row * width:(row + 1) * width] for row in range(height)]
+
+
+def _make_heatmap_views(base_rgb, kind, heat):
+    """
+    Build the picture shown in the report.
+
+    If the uploaded image is available, return the heatmap laid over it.
+    Otherwise return the coloured heatmap on its own.
+    """
+    if kind == "intensity":
+        if base_rgb is None:
+            return _colorize(heat)
+        gray = heat.resize(base_rgb.size, PILImage.Resampling.BILINEAR)
+        mask = gray.point([int(v * OVERLAY_STRENGTH) for v in range(256)])
+        return PILImage.composite(_colorize(gray), base_rgb, mask)
+
+    # already coloured
+    if base_rgb is None:
+        return heat
+    heat = heat.resize(base_rgb.size, PILImage.Resampling.BILINEAR)
+    return PILImage.blend(base_rgb, heat, PRECOLORED_BLEND)
+
+
+def _legend_flowables(width):
+    """A small Low -> High colour bar to explain the heatmap colours."""
+    steps = 256
+    bar = PILImage.new("L", (steps, 1))
+    bar.putdata(list(range(steps)))
+    bar = _colorize(bar).resize((steps, 12))
+    buffer = BytesIO()
+    bar.save(buffer, format="PNG")
+    buffer.seek(0)
+
+    small = ParagraphStyle("LegendText", parent=getSampleStyleSheet()["Normal"],
+                           fontSize=8, leading=10, textColor=colors.grey)
+    small_right = ParagraphStyle("LegendRight", parent=small, alignment=2)
+    labels = Table([[Paragraph("Low influence", small),
+                     Paragraph("High influence", small_right)]],
+                   colWidths=[width / 2, width / 2])
+    labels.setStyle(TableStyle([
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 1),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+    ]))
+    return [Spacer(1, 4), Image(buffer, width=width, height=0.3 * cm), labels]
+
+
+def _heatmap_section(image_path, heatmap, heading_style, note_style):
+    """
+    Build the 'Uploaded Image + Explanation Heatmap' part of the report.
+    Returns a list of ReportLab flowables. Never raises.
+    """
+    base = getSampleStyleSheet()["Normal"]
+    caption_style = ParagraphStyle("Caption", parent=base, fontSize=9, leading=12,
+                                   textColor=colors.HexColor("#555555"), alignment=1,
+                                   spaceBefore=4)
+    explain_style = ParagraphStyle("Explain", parent=base, fontSize=9, leading=12,
+                                   textColor=colors.grey, spaceBefore=6)
+
+    base_rgb, image_message = _open_rgb(image_path)
+    kind, heat, heat_message = _prepare_heatmap(heatmap)
+
+    # Heatmap unusable -> fall back to the plain image section + a short note.
+    if kind is None:
+        out = [Paragraph("Uploaded Image", heading_style)]
+        pdf_image, _ = _load_image(image_path)
+        if pdf_image is not None:
+            box = Table([[pdf_image]], hAlign="CENTER")
+            box.setStyle(TableStyle([
+                ("BOX", (0, 0), (-1, -1), 0.75, MID_GREY),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ]))
+            out.append(box)
+        else:
+            out.append(Paragraph(f"Image not available: {escape(image_message)}", note_style))
+        out.append(Spacer(1, 6))
+        out.append(Paragraph(f"Heatmap not available: {escape(heat_message)}", note_style))
+        return out
+
+    shown = _make_heatmap_views(base_rgb, kind, heat)
+    legend_width = PANEL_WIDTH * 0.8
+
+    # Heatmap but no usable image -> show the heatmap on its own.
+    if base_rgb is None:
+        out = [Paragraph("Explanation Heatmap", heading_style)]
+        panel = [_to_flowable(shown, MAX_IMAGE_WIDTH, MAX_IMAGE_HEIGHT),
+                 Paragraph("Heatmap (uploaded image not available: "
+                           f"{escape(image_message)})", caption_style)]
+        if kind == "intensity":
+            panel += _legend_flowables(legend_width)
+        box = Table([[panel]], hAlign="CENTER")
+        box.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.75, MID_GREY),
+                                 ("TOPPADDING", (0, 0), (-1, -1), 6),
+                                 ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                                 ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                                 ("RIGHTPADDING", (0, 0), (-1, -1), 10)]))
+        return [*out, box]
+
+    # Normal case: original image on the left, heatmap overlay on the right.
+    left = [_to_flowable(base_rgb, PANEL_WIDTH, PANEL_HEIGHT),
+            Paragraph("Uploaded image", caption_style)]
+    right = [_to_flowable(shown, PANEL_WIDTH, PANEL_HEIGHT),
+             Paragraph("Heatmap overlay", caption_style)]
+    if kind == "intensity":
+        right += _legend_flowables(legend_width)
+
+    panels = Table([[left, right]], colWidths=[8.5 * cm, 8.5 * cm], hAlign="CENTER")
+    panels.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("BOX", (0, 0), (-1, -1), 0.75, MID_GREY),
+        ("LINEAFTER", (0, 0), (0, -1), 0.5, MID_GREY),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    return [
+        Paragraph("Uploaded Image and Explanation Heatmap", heading_style),
+        panels,
+        Paragraph("Warmer colours (red/yellow) mark the areas that influenced the model's "
+                  "decision most. The heatmap shows where the model looked; it is not "
+                  "proof that those areas were manipulated.", explain_style),
+    ]
 
 
 def _footer(report_id):
@@ -153,7 +424,8 @@ def _footer(report_id):
 # ----------------------------------------------------------------------
 # Main function
 # ----------------------------------------------------------------------
-def generate_report(prediction, confidence, image_path=None, model_name=None):
+def generate_report(prediction, confidence, image_path=None, model_name=None,
+                    heatmap=None):
     """
     Create a PDF report and save it in the `reports/` folder.
 
@@ -168,6 +440,12 @@ def generate_report(prediction, confidence, image_path=None, model_name=None):
         is still created with a short note instead of the image.
     model_name : str, optional
         Name of the model that made the prediction.
+    heatmap : 2-D array, torch tensor, str or Path, optional
+        Explanation map (e.g. Grad-CAM) showing which areas of the image
+        influenced the prediction. Either a 2-D array of values (any range -
+        it is rescaled automatically) or the path of an image file (grayscale
+        or already coloured). It is drawn over the uploaded image. If it is
+        missing or unusable, the report is still created with a short note.
 
     Returns
     -------
@@ -210,11 +488,7 @@ def generate_report(prediction, confidence, image_path=None, model_name=None):
     disclaimer_style = ParagraphStyle("Disclaimer", parent=base, fontSize=9,
                                       textColor=colors.HexColor("#555555"), leading=13)
 
-    result_color = (
-    GREEN if label == "Real"
-    else colors.grey if label == "Inconclusive"
-    else RED
-)
+    result_color = GREEN if label == "Real" else RED
     result_style = ParagraphStyle("Result", parent=base, fontName="Helvetica-Bold",
                                   fontSize=18, leading=22, textColor=result_color)
 
@@ -244,19 +518,23 @@ def generate_report(prediction, confidence, image_path=None, model_name=None):
     ]))
     story.append(details)
 
-    # 6. Uploaded image (or a note if it is not available)
-    story.append(Paragraph("Uploaded Image", heading_style))
-    pdf_image, image_message = _load_image(image_path)
-    if pdf_image is not None:
-        image_box = Table([[pdf_image]], hAlign="CENTER")
-        image_box.setStyle(TableStyle([
-            ("BOX", (0, 0), (-1, -1), 0.75, MID_GREY),
-            ("TOPPADDING", (0, 0), (-1, -1), 6),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-        ]))
-        story.append(image_box)
+    # 6. Uploaded image (and the heatmap, if one was given)
+    if heatmap is None:
+        # --- no heatmap: same layout as before -----------------------------
+        story.append(Paragraph("Uploaded Image", heading_style))
+        pdf_image, image_message = _load_image(image_path)
+        if pdf_image is not None:
+            image_box = Table([[pdf_image]], hAlign="CENTER")
+            image_box.setStyle(TableStyle([
+                ("BOX", (0, 0), (-1, -1), 0.75, MID_GREY),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ]))
+            story.append(image_box)
+        else:
+            story.append(Paragraph(f"Image not available: {escape(image_message)}", note_style))
     else:
-        story.append(Paragraph(f"Image not available: {escape(image_message)}", note_style))
+        story.extend(_heatmap_section(image_path, heatmap, heading_style, note_style))
 
     # 7. Prediction and confidence
     story.append(Paragraph("Detection Result", heading_style))
